@@ -188,7 +188,7 @@ class OwnerCommandTests(unittest.IsolatedAsyncioTestCase):
         scope = bot.set_my_commands.await_args.kwargs["scope"]
         self.assertEqual(
             [command.command for command in commands],
-            ["status", "sources", "markets", "calendar"],
+            ["status", "sources", "markets", "calendar", "addsource", "removesource"],
         )
         self.assertIsInstance(commands[0], BotCommand)
         self.assertIsInstance(scope, BotCommandScopeChat)
@@ -255,7 +255,7 @@ class OwnerCommandTests(unittest.IsolatedAsyncioTestCase):
     async def test_handlers_are_registered(self) -> None:
         application = SimpleNamespace(add_handler=Mock())
         register_handlers(application)  # type: ignore[arg-type]
-        self.assertEqual(application.add_handler.call_count, 10)
+        self.assertEqual(application.add_handler.call_count, 13)
         command_handlers = [
             call.args[0]
             for call in application.add_handler.call_args_list

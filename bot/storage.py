@@ -240,6 +240,15 @@ class StateStore:
             )
             await self._db.execute(
                 """
+                CREATE TABLE IF NOT EXISTS custom_sources (
+                    name TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    market TEXT NOT NULL
+                )
+                """
+            )
+            await self._db.execute(
+                """
                 CREATE TABLE IF NOT EXISTS calendar_notifications (
                     event_id TEXT NOT NULL,
                     notification_type TEXT NOT NULL,
@@ -434,6 +443,47 @@ class StateStore:
                 )
             await self._connection().commit()
             return enabled
+
+    async def custom_sources(self) -> tuple[tuple[str, str, str], ...]:
+        async with self._db_lock:
+            cursor = await self._connection().execute(
+                "SELECT name, url, market FROM custom_sources ORDER BY rowid"
+            )
+            rows = await cursor.fetchall()
+            await cursor.close()
+            return tuple((row[0], row[1], row[2]) for row in rows)
+
+    async def add_custom_source(self, name: str, url: str, market: str) -> bool:
+        async with self._db_lock:
+            cursor = await self._connection().execute(
+                "INSERT OR IGNORE INTO custom_sources (name, url, market) VALUES (?, ?, ?)",
+                (name, url, market),
+            )
+            added = cursor.rowcount == 1
+            await cursor.close()
+            await self._connection().commit()
+            return added
+
+    async def remove_source(self, name: str) -> None:
+        """Delete a custom source, or hide a built-in one."""
+        async with self._db_lock:
+            cursor = await self._connection().execute(
+                "DELETE FROM custom_sources WHERE name = ?", (name,)
+            )
+            was_custom = cursor.rowcount == 1
+            await cursor.close()
+            if not was_custom:
+                await self._write_bool_setting(f"source_removed:{name}", True)
+            await self._connection().commit()
+
+    async def source_removed(self, name: str) -> bool:
+        async with self._db_lock:
+            return await self._read_bool_setting(f"source_removed:{name}", False)
+
+    async def set_source_removed(self, name: str, removed: bool) -> None:
+        async with self._db_lock:
+            await self._write_bool_setting(f"source_removed:{name}", removed)
+            await self._connection().commit()
 
     async def market_enabled(self, market: str) -> bool:
         async with self._db_lock:
@@ -719,7 +769,7 @@ class StateStore:
         deepseek_required: bool,
         final_status: str | None = None,
     ) -> None:
-        if final_status not in {None, "processed", "deferred"}:
+        if final_status not in {None, "processed", "deferred", "irrelevant"}:
             raise ValueError("Unsupported final analysis status")
         async with self._db_lock:
             await self._connection().execute(

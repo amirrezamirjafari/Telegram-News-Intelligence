@@ -40,6 +40,7 @@ class Settings:
     db_path: Path
     calendar_feed_url: str
     calendar_reminder_minutes: int
+    immediate_delivery: bool = True
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -132,6 +133,13 @@ class Settings:
         if calendar_reminder_minutes < 1:
             raise ValueError("CALENDAR_REMINDER_MINUTES must be at least 1")
 
+        immediate_delivery = os.getenv("IMMEDIATE_DELIVERY", "true").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+        }
+
         return cls(
             telegram_bot_token=token,
             owner_chat_id=owner_chat_id,
@@ -150,6 +158,7 @@ class Settings:
             db_path=db_path,
             calendar_feed_url=calendar_feed_url,
             calendar_reminder_minutes=calendar_reminder_minutes,
+            immediate_delivery=immediate_delivery,
         )
 
 

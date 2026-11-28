@@ -52,6 +52,7 @@ async def post_init(application: Application) -> None:
         ),
         gemini_calls_per_cycle=settings.gemini_calls_per_cycle,
         deepseek_daily_call_cap=settings.deepseek_daily_call_cap,
+        immediate_delivery=settings.immediate_delivery,
     )
     calendar_feed_client = CalendarFeedClient(
         settings.calendar_feed_url,

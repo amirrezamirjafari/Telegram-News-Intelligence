@@ -18,6 +18,7 @@ from bot.digest import send_deferred_digest
 from bot.fetchers.base import BaseFetcher, FetchResult, Source
 from bot.formatter import format_analysis_message
 from bot.pipeline import NewsPipeline
+from bot.sources import load_sources
 from bot.storage import StateStore
 
 LOGGER = logging.getLogger(__name__)
@@ -105,6 +106,7 @@ async def fetch_and_enqueue(
     if await state_store.is_paused():
         return
 
+    sources = await load_sources(state_store, sources)
     effective_sources: list[Source] = []
     for source in sources:
         enabled = await state_store.source_enabled(source.name, source.enabled)
