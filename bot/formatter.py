@@ -32,6 +32,13 @@ def format_analysis_message(
     analysis: NewsAnalysis,
     link: str,
 ) -> str:
+    if analysis.title_fa is not None:
+        return _format_compact_message(
+            source_name=source_name,
+            published_at=published_at,
+            analysis=analysis,
+            link=link,
+        )
     impact_emoji, impact_label = IMPACT_LABELS[analysis.impact]
     safe_title = _escape(title[:800])
     safe_market = _escape(MARKET_LABELS.get(market, "نامشخص"))
@@ -90,6 +97,75 @@ def format_analysis_message(
         )
     )
     return "\n".join(lines)
+
+
+COMPACT_SENTIMENT = {
+    "positive": "مثبت برای دارایی‌های ریسکی",
+    "negative": "منفی برای دارایی‌های ریسکی",
+    "neutral": "خنثی یا نامشخص",
+}
+DIRECTION_LABELS = {
+    "up": "▲ صعودی",
+    "down": "▼ نزولی",
+    "mixed": "↔ متناقض",
+    "unclear": " نامشخص",
+}
+LRM = "\u200e"
+
+
+def _format_compact_message(
+    *,
+    source_name: str,
+    published_at: str | None,
+    analysis: NewsAnalysis,
+    link: str,
+) -> str:
+    impact_emoji, impact_label = IMPACT_LABELS[analysis.impact]
+    lines = [
+        f"{impact_emoji} <b>{_escape((analysis.title_fa or '')[:200])}</b>",
+        "",
+        _escape(analysis.summary_fa[:1200]),
+        "",
+        f"📈 <b>اثر روی چارت</b> (اهمیت: {_escape(impact_label)})",
+    ]
+    lines.extend(
+        f"• {LRM}{_escape(asset)}{LRM} {DIRECTION_LABELS[direction]}"
+        for asset, direction in analysis.directions
+    )
+    lines.append(_escape(analysis.reasoning_fa[:300]))
+    sentiment = COMPACT_SENTIMENT[analysis.sentiment]
+    confidence = (
+        f" (اطمینان تقریبی مدل: {analysis.confidence:.0%})"
+        if analysis.confidence is not None
+        else ""
+    )
+    lines.extend(("", f"🧭 <b>سنتیمنت:</b> {sentiment}{confidence}"))
+    if analysis.possible_impact_fa is not None:
+        lines.append(
+            "🔎 <b>سناریوی احتمالی:</b> " + _escape(analysis.possible_impact_fa[:700])
+        )
+    source = _escape(source_name[:120])
+    when = _format_clock(published_at)
+    safe_link = link[:2048]
+    if _is_http_url(safe_link):
+        source_line = f'🔗 <a href="{_escape(safe_link)}">{source}</a>'
+    else:
+        source_line = f"🔗 {source}"
+    lines.append(f"{source_line} · {LRM}{when}{LRM}")
+    lines.append("<i>تحلیل ماشینی و تأییدنشده است؛ توصیهٔ معاملاتی نیست.</i>")
+    return "\n".join(lines)
+
+
+def _format_clock(value: str | None) -> str:
+    if not value:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%H:%M UTC")
 
 
 def _escape(value: str) -> str:

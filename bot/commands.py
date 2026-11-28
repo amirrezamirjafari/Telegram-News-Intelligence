@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import html
 from datetime import datetime
 from typing import Final
@@ -19,11 +20,13 @@ from telegram.ext import (
 )
 
 from bot.calendar.models import CalendarEvent
+from bot.classification import classify_entry
 from bot.config import Settings
 from bot.digest import send_deferred_digest
 from bot.fetchers.base import Source
 from bot.scheduler import OwnerMessageQueue
-from bot.sources import SOURCES
+from bot.source_manager import SourceResolveError, resolve_feed
+from bot.sources import SOURCES, load_sources
 from bot.storage import SourceState, StateStore
 
 MARKETS: Final[tuple[tuple[str, str], ...]] = (
@@ -37,6 +40,8 @@ OWNER_COMMANDS: Final[tuple[BotCommand, ...]] = (
     BotCommand("sources", "مدیریت منابع خبری"),
     BotCommand("markets", "مدیریت بازارها"),
     BotCommand("calendar", "رویدادهای اقتصادی امروز"),
+    BotCommand("addsource", "افزودن منبع خبری (سایت یا RSS)"),
+    BotCommand("removesource", "حذف منبع خبری"),
 )
 
 
@@ -57,6 +62,8 @@ def register_handlers(application: Application) -> None:
         ("markets", markets_command),
         ("calendar", calendar_command),
         ("calender", calendar_command),
+        ("addsource", addsource_command),
+        ("removesource", removesource_command),
         ("digest", digest_command),
         ("pause", pause_command),
         ("resume", resume_command),
@@ -64,6 +71,9 @@ def register_handlers(application: Application) -> None:
         application.add_handler(CommandHandler(command, handler))
     application.add_handler(
         CallbackQueryHandler(toggle_callback, pattern=r"^(source|market):")
+    )
+    application.add_handler(
+        CallbackQueryHandler(remove_source_callback, pattern=r"^rmsrc:")
     )
 
 
@@ -75,7 +85,9 @@ async def start_command(
     await _messages(context).put(
         "ربات اخبار بازار فعال است.\n"
         "/status — وضعیت منابع و خبرها\n"
-        "/sources — مدیریت منابع\n"
+        "/sources — روشن یا خاموش‌کردن منابع\n"
+        "/addsource — افزودن منبع (آدرس سایت یا RSS)\n"
+        "/removesource — حذف منبع\n"
         "/markets — مدیریت بازارها\n"
         "/calendar — رویدادهای مهم امروز\n"
         "/digest — ارسال فوری خلاصهٔ خبرهای کم‌تأثیر و متوسط\n"
@@ -107,7 +119,8 @@ async def status_command(
         for market, label in MARKETS
     )
     lines.append("<b>آخرین دریافت هر منبع:</b>")
-    for source in SOURCES:
+    sources = await load_sources(store, SOURCES)
+    for source in sources:
         state = await store.get(source.name)
         enabled = await store.source_enabled(source.name, source.enabled)
         lines.append(
@@ -115,7 +128,7 @@ async def status_command(
         )
     failing = [
         source.name
-        for source in SOURCES
+        for source in sources
         if (state := await store.get(source.name)).consecutive_failures > 0
         or state.disabled
     ]
@@ -131,13 +144,14 @@ async def sources_command(
 ) -> None:
     if await _authorized_settings(update, context) is None:
         return
+    sources = await load_sources(_store(context), SOURCES)
     enabled_map = {
         index: await _store(context).source_enabled(source.name, source.enabled)
-        for index, source in enumerate(SOURCES)
+        for index, source in enumerate(sources)
     }
     await _messages(context).put(
         "برای روشن یا خاموش‌کردن هر منبع، دکمهٔ آن را انتخاب کنید:",
-        reply_markup=_source_keyboard(enabled_map),
+        reply_markup=_source_keyboard(enabled_map, sources),
     )
 
 
@@ -178,6 +192,115 @@ async def calendar_command(
         "\n\n".join(_format_calendar_event(event, settings) for event in todays_events),
         parse_mode="HTML",
     )
+
+
+async def addsource_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if await _authorized_settings(update, context) is None:
+        return
+    messages = _messages(context)
+    args = context.args or []
+    if not args:
+        await messages.put(
+            "آدرس سایت یا فید RSS را بعد از دستور بفرستید (نام اختیاری است):\n"
+            "/addsource https://example.com/feed نام‌منبع"
+        )
+        return
+
+    store = _store(context)
+    try:
+        feed = await resolve_feed(args[0])
+    except SourceResolveError as exc:
+        await messages.put(f"افزودن منبع ناموفق بود: {exc}")
+        return
+
+    for built_in in SOURCES:
+        if built_in.url == feed.url and await store.source_removed(built_in.name):
+            await store.set_source_removed(built_in.name, False)
+            await messages.put(f"منبع «{built_in.name}» دوباره فعال شد.")
+            return
+
+    name = " ".join(args[1:]).strip()[:40] or feed.name
+    current = await load_sources(store, SOURCES)
+    taken = {source.name.casefold() for source in (*current, *SOURCES)}
+    if feed.url in {source.url for source in current}:
+        await messages.put("این منبع قبلاً اضافه شده است.")
+        return
+    if name.casefold() in taken or not await store.add_custom_source(
+        name, feed.url, "macro"
+    ):
+        await messages.put(
+            "منبعی با این نام وجود دارد؛ نام دیگری بعد از آدرس بنویسید."
+        )
+        return
+
+    # Existing items become the baseline so only new stories are delivered.
+    seeded = 0
+    for entry in feed.entries:
+        classified = classify_entry(entry)
+        if classified is None:
+            continue
+        await store.record_story(
+            name,
+            classified.title,
+            classified.link,
+            classified.summary,
+            market=classified.market,
+            published_at=(
+                classified.published_at.isoformat()
+                if classified.published_at is not None
+                else None
+            ),
+            analysis_status="seeded",
+        )
+        seeded += 1
+    await messages.put(
+        f"✅ منبع «{name}» اضافه شد. {seeded} خبر موجود به‌عنوان پایه ثبت شد "
+        "و از این به بعد فقط خبرهای تازهٔ مرتبط ارسال می‌شود."
+    )
+
+
+async def removesource_command(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    if await _authorized_settings(update, context) is None:
+        return
+    sources = await load_sources(_store(context), SOURCES)
+    if not sources:
+        await _messages(context).put("هیچ منبعی باقی نمانده است.")
+        return
+    await _messages(context).put(
+        "منبعی که می‌خواهید حذف شود را انتخاب کنید:",
+        reply_markup=_remove_keyboard(sources),
+    )
+
+
+async def remove_source_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    query = update.callback_query
+    if query is None:
+        return
+    if await _authorized_settings(update, context) is None:
+        await query.answer()
+        return
+    store = _store(context)
+    key = (query.data or "").partition(":")[2]
+    sources = await load_sources(store, SOURCES)
+    target = next((item for item in sources if _source_key(item.name) == key), None)
+    if target is None:
+        await query.answer("این منبع دیگر وجود ندارد.", show_alert=True)
+        return
+    await store.remove_source(target.name)
+    remaining = await load_sources(store, SOURCES)
+    if remaining:
+        await query.edit_message_reply_markup(
+            reply_markup=_remove_keyboard(remaining)
+        )
+    else:
+        await query.edit_message_text("همهٔ منابع حذف شدند.")
+    await query.answer(f"{target.name} حذف شد")
 
 
 async def digest_command(
@@ -223,9 +346,10 @@ async def toggle_callback(
         return
     data = query.data or ""
     if data.startswith("source:"):
+        sources = await load_sources(_store(context), SOURCES)
         try:
             index = int(data.partition(":")[2])
-            source = SOURCES[index]
+            source = sources[index]
         except (IndexError, ValueError):
             await query.answer("منبع نامعتبر است.", show_alert=True)
             return
@@ -236,10 +360,10 @@ async def toggle_callback(
             source_index: await _store(context).source_enabled(
                 item.name, item.enabled
             )
-            for source_index, item in enumerate(SOURCES)
+            for source_index, item in enumerate(sources)
         }
         await query.edit_message_reply_markup(
-            reply_markup=_source_keyboard(enabled_map)
+            reply_markup=_source_keyboard(enabled_map, sources)
         )
         await query.answer(f"{source.name}: {'روشن' if enabled else 'خاموش'}")
         return
@@ -278,7 +402,11 @@ def _messages(context: ContextTypes.DEFAULT_TYPE) -> OwnerMessageQueue:
     return context.application.bot_data["owner_messages"]
 
 
-def _source_keyboard(enabled_map: dict[int, bool]) -> InlineKeyboardMarkup:
+def _source_keyboard(
+    enabled_map: dict[int, bool],
+    sources: tuple[Source, ...] | None = None,
+) -> InlineKeyboardMarkup:
+    sources = SOURCES if sources is None else sources
     return InlineKeyboardMarkup(
         [
             [
@@ -287,7 +415,25 @@ def _source_keyboard(enabled_map: dict[int, bool]) -> InlineKeyboardMarkup:
                     callback_data=f"source:{index}",
                 )
             ]
-            for index, source in enumerate(SOURCES)
+            for index, source in enumerate(sources)
+        ]
+    )
+
+
+def _source_key(name: str) -> str:
+    return hashlib.sha1(name.encode("utf-8")).hexdigest()[:10]
+
+
+def _remove_keyboard(sources: tuple[Source, ...]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"🗑 {source.name}",
+                    callback_data=f"rmsrc:{_source_key(source.name)}",
+                )
+            ]
+            for source in sources
         ]
     )
 

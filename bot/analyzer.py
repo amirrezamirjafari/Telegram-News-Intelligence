@@ -7,6 +7,7 @@ from typing import Literal
 
 Sentiment = Literal["positive", "negative", "neutral"]
 Impact = Literal["low", "medium", "high"]
+DIRECTIONS = {"up", "down", "mixed", "unclear"}
 
 EXPECTED_FIELDS = {
     "summary_fa",
@@ -33,10 +34,24 @@ class NewsAnalysis:
     possible_impact_fa: str | None = None
     deep_confidence: float | None = None
     deep_caveat_fa: str | None = None
+    relevant: bool | None = None
+    title_fa: str | None = None
+    directions: tuple[tuple[str, str], ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         result = asdict(self)
         result["assets"] = list(self.assets)
+        if self.relevant is None:
+            result.pop("relevant")
+        if self.title_fa is None:
+            result.pop("title_fa")
+        if self.directions:
+            result["directions"] = [
+                {"asset": asset, "direction": direction}
+                for asset, direction in self.directions
+            ]
+        else:
+            result.pop("directions")
         if self.confidence is None:
             result.pop("confidence")
         if self.possible_impact_fa is None:
@@ -54,6 +69,9 @@ def validate_analysis(value: object) -> NewsAnalysis:
         "possible_impact_fa",
         "deep_confidence",
         "deep_caveat_fa",
+        "relevant",
+        "title_fa",
+        "directions",
     }
     if (
         not isinstance(value, dict)
@@ -75,8 +93,8 @@ def validate_analysis(value: object) -> NewsAnalysis:
         for sentence in re.split(r"(?<=[.!?؟])\s+|\n+", summary.strip())
         if sentence.strip()
     ]
-    if len(sentences) not in {2, 3} or not PERSIAN_SCRIPT.search(summary):
-        raise InvalidAnalysisResponse("summary_fa must contain 2-3 Persian sentences")
+    if len(sentences) not in {1, 2, 3} or not PERSIAN_SCRIPT.search(summary):
+        raise InvalidAnalysisResponse("summary_fa must contain 1-3 Persian sentences")
 
     if (
         not isinstance(assets, list)
@@ -126,6 +144,34 @@ def validate_analysis(value: object) -> NewsAnalysis:
     ):
         raise InvalidAnalysisResponse("deep_caveat_fa must be short Persian text")
 
+    relevant = value.get("relevant")
+    if relevant is not None and not isinstance(relevant, bool):
+        raise InvalidAnalysisResponse("relevant must be a boolean")
+    title_fa = value.get("title_fa")
+    if title_fa is not None and (
+        not isinstance(title_fa, str)
+        or not title_fa.strip()
+        or len(title_fa) > 200
+        or not PERSIAN_SCRIPT.search(title_fa)
+    ):
+        raise InvalidAnalysisResponse("title_fa must be a short Persian headline")
+    raw_directions = value.get("directions")
+    directions: list[tuple[str, str]] = []
+    if raw_directions is not None:
+        if not isinstance(raw_directions, list) or len(raw_directions) > 6:
+            raise InvalidAnalysisResponse("directions must be a short list")
+        for item in raw_directions:
+            if (
+                not isinstance(item, dict)
+                or set(item) != {"asset", "direction"}
+                or not isinstance(item["asset"], str)
+                or not item["asset"].strip()
+                or len(item["asset"]) > 40
+                or item["direction"] not in DIRECTIONS
+            ):
+                raise InvalidAnalysisResponse("directions item is invalid")
+            directions.append((item["asset"].strip(), item["direction"]))
+
     return NewsAnalysis(
         summary_fa=summary.strip(),
         assets=tuple(asset.strip() for asset in assets),
@@ -138,6 +184,9 @@ def validate_analysis(value: object) -> NewsAnalysis:
         ),
         deep_confidence=deep_confidence,
         deep_caveat_fa=deep_caveat.strip() if deep_caveat is not None else None,
+        relevant=relevant,
+        title_fa=title_fa.strip() if title_fa is not None else None,
+        directions=tuple(directions),
     )
 
 

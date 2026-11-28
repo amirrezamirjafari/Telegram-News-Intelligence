@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from bot.fetchers.base import Source
+from bot.storage import StateStore
 
 SOURCES: tuple[Source, ...] = (
     Source(
@@ -62,3 +65,16 @@ SOURCES: tuple[Source, ...] = (
         verification_note="Unofficial Reuters-restricted Google News RSS query.",
     ),
 )
+
+
+async def load_sources(
+    store: StateStore, base: Sequence[Source] | None = None
+) -> tuple[Source, ...]:
+    """Built-in sources (minus removed ones) plus owner-added RSS sources."""
+    built_in = SOURCES if base is None else base
+    active = [
+        source for source in built_in if not await store.source_removed(source.name)
+    ]
+    for name, url, market in await store.custom_sources():
+        active.append(Source(name=name, market=market, type="rss", url=url))  # type: ignore[arg-type]
+    return tuple(active)
